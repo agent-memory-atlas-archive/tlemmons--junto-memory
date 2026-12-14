@@ -73,6 +73,32 @@ def _wired(monkeypatch):
     db._cols["registered_agents"] = _FakeCollection(ROSTER)
     db.projects.find_one = lambda *a, **k: {"name": "cerebro", "admins": ["human"]}
     monkeypatch.setattr(sessions_mod, "get_mongo", lambda: db)
+
+    # No Chroma in CI: stub every Chroma-backed helper start_session touches.
+    class _Coll:
+        async def query(self, *a, **k):
+            return {"documents": [[]], "metadatas": [[]], "ids": [[]], "distances": [[]]}
+
+        async def get(self, *a, **k):
+            return {"documents": [], "metadatas": [], "ids": []}
+
+    async def _fake_get_chroma():
+        return object()
+
+    async def _fake_coll(*a, **k):
+        return _Coll()
+
+    async def _empty(*a, **k):
+        return []
+
+    monkeypatch.setattr(sessions_mod, "get_chroma", _fake_get_chroma)
+    monkeypatch.setattr(sessions_mod, "get_project_collection", _fake_coll)
+    monkeypatch.setattr(sessions_mod, "get_shared_collection", _fake_coll)
+    monkeypatch.setattr(sessions_mod, "get_relevant_locks_for_session", lambda *a: [])
+    monkeypatch.setattr(sessions_mod, "get_pending_signals", lambda *a: [])
+    monkeypatch.setattr(sessions_mod, "get_blocking_others", lambda *a: [])
+    monkeypatch.setattr(sessions_mod, "get_recent_modifications", _empty)
+    monkeypatch.setattr(sessions_mod, "get_interface_updates", _empty)
     monkeypatch.setattr(
         messaging_mod, "inbox_lane_counts", lambda db, project, instance: {})
     active_sessions.clear()
