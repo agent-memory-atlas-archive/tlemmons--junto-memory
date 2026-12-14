@@ -55,6 +55,50 @@ NOTABLE_TOOLS = [
 ]
 
 
+IDENTITY_WARNING_ROSTER_CAP = 25
+
+
+def build_identity_warning(project, suggested_name=None, db=None):
+    """Warning text for a session started without a real claude_instance.
+
+    backlog_b91ec43f6763: memory_start_session(agent="x") drops the unknown
+    kwarg and falls back to claude_instance="unknown". Pushes go to the real
+    name, but pulls run as "unknown" and find nothing. Lists the project's
+    roster (non-retired registered_agents) so the agent can pick its name.
+    Best-effort: a DB failure just leaves the roster out.
+    """
+    roster = []
+    try:
+        if db is None:
+            db = get_mongo()
+        if db is not None:
+            roster = sorted(
+                a["name"] for a in db.registered_agents.find(
+                    {"project": project, "tier": {"$ne": "retired"}},
+                    {"name": 1},
+                )
+                if a.get("name") and a["name"] != "unknown"
+            )
+    except Exception:
+        roster = []
+    msg = (
+        "You started a session WITHOUT an identity: claude_instance is "
+        f"'unknown' in project '{project}'. Messages sent to your real name "
+        "will NOT reach this session, so you will miss them. Check the call: "
+        "the argument is claude_instance= (a misspelled one such as agent= or "
+        "name= is silently dropped). Call memory_start_session again with "
+        "claude_instance='<your name>'."
+    )
+    if suggested_name:
+        msg += f" Your working directory matches '{suggested_name}'."
+    if roster:
+        shown = roster[:IDENTITY_WARNING_ROSTER_CAP]
+        more = len(roster) - len(shown)
+        msg += f" Known agents in '{project}': {', '.join(shown)}"
+        msg += f" (+{more} more)." if more > 0 else "."
+    return msg
+
+
 def _active_component_peers(db, project, instance, subscribed_components,
                             window_minutes=15, limit=20):
     """Other agents recently active in any of `instance`'s subscribed components.
@@ -229,7 +273,10 @@ async def memory_start_session(
 
     Args:
         project: Project you're working on (e.g., 'emailtriage', 'nimbus')
-        claude_instance: Identifier for this agent (e.g., 'main', 'agent-1')
+        claude_instance: Identifier for this agent (e.g., 'main', 'agent-1').
+            Omitted (or a misspelled kwarg such as agent=, which is dropped)
+            means "unknown": the session starts, but messages to your real
+            name won't reach it. The reply then carries identity_warning.
         task_description: Brief description of what you're about to work on
         tmux_target: Optional delivery target routing string (opaque, used by
             external dispatcher; leave blank unless your setup uses one)
@@ -695,6 +742,15 @@ async def memory_start_session(
     except Exception as e:
         print(f"[MCP] Agent directory/registry check failed (non-fatal): {e}")
 
+    # Identity footgun (backlog_b91ec43f6763): a missing claude_instance, or a
+    # misspelled kwarg (agent=, name=) that the transport drops, leaves the
+    # default "unknown". The session works, but pushes addressed to the real
+    # name never match pulls run as "unknown". Warn only; never refuse.
+    _identity_warning = None
+    if not principal and (claude_instance or "").strip().lower() in ("", "unknown"):
+        _identity_warning = build_identity_warning(
+            normalized_project, _identity_suggestion)
+
     # Roles / tech / runtime (design:agent-roles-v0). Explicit args win, then
     # the registered profile, then (tech only) the project stack.
     from shared_memory import roles as roles_mod
@@ -1046,6 +1102,8 @@ async def memory_start_session(
     # change once present, even though presence itself can change.
     if _rename_redirect_warning:
         output["rename_redirect"] = _rename_redirect_warning
+    if _identity_warning:
+        output["identity_warning"] = _identity_warning
     if _identity_suggestion:
         output["identity_suggestion"] = {
             "suggested_name": _identity_suggestion,
