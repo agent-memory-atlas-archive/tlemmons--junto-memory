@@ -657,12 +657,14 @@ class TestSupervisor:
         supervisor counts a supervisor_error, sleeps backoff, and tries
         again. Reconnects only count successful client builds."""
         builds_done = 0
+        second_build_done = asyncio.Event()
 
         async def build():
             nonlocal builds_done
             builds_done += 1
             if builds_done == 1:
                 raise ConnectionError("primary unreachable")
+            second_build_done.set()
             primary = _CancellingFakeMCPClient("primary")
             local = _CancellingFakeMCPClient("local")
             primary.queue("memory_sync_pull", _empty_pull("central"))
@@ -676,7 +678,12 @@ class TestSupervisor:
         stop_event = asyncio.Event()
 
         async def stopper():
-            await asyncio.sleep(0.05)
+            # Stop only after the retry build succeeded. A fixed real-time
+            # sleep raced the backoff on a loaded box: stop could fire
+            # before the second build, leaving builds_done == 1
+            # (backlog_6845f0c3669f).
+            await asyncio.wait_for(second_build_done.wait(), timeout=5.0)
+            await asyncio.sleep(0.01)
             stop_event.set()
 
         sup_stats_task = asyncio.create_task(
