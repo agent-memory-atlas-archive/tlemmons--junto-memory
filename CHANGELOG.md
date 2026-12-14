@@ -13,6 +13,7 @@ version via `memory_health` (`server_version`).
   - Every bump writes a `settings.changed` event (new `settings_events` collection, no TTL). New `memory_project(action="settings_since", name, cursor, limit)` pages through them with an opaque cursor.
   - `memory_start_session(settings_signals=true)` opts a session into `notifications/junto/settings` push hints for its project.
   - /admin settings catalog: per-key `allowed` / `min` / `max` (mirroring the validators), `write_role`, `is_set` for secrets, and a section `version`. Writes record an `X-Junto-Via` header in config_changes.
+- **`identity_warning` on `memory_start_session`** (backlog_b91ec43f6763). Previously, a call without `claude_instance` (or with a misspelled kwarg such as `agent=`, which is silently dropped) started a session as `unknown` with no signal. Messages pushed to the real name never matched pulls run as `unknown` (madrox@cerebro ran this way for ~5 days). The reply now carries a one-shot `identity_warning` string naming the project's non-retired roster (capped at 25). Additive: warn only, the session still starts, and no existing field changes.
 
 ### Fixed
 - **memory_guidelines get/list no longer crash on seeded rows** (backlog_b1073f97e7f3, found by grok@junto). The boot seed stores `updated` as a datetime, which json.dumps refused ("Object of type datetime is not JSON serializable"); both actions now return it as an ISO string. Default-scope `list` failed outright because it reads every scope.
