@@ -253,3 +253,18 @@ def test_scoped_learning_is_found(monkeypatch):
     out = _run("## Key Context\n- pull learning_0123456789abcdef first\n")
     assert "scoped" in kinds
     assert out["checked"] == 1 and out["changed"] == []
+
+
+def test_superseded_learning_names_replacement(monkeypatch):
+    _patch(monkeypatch, {}, {"learning_0123456789abcdef": {"status": "superseded",
+                                                          "superseded_by": "learning_fedcba9876543210"}})
+    out = _run("## Key Context\n- pull learning_0123456789abcdef before X\n")
+    assert out["changed"][0]["what"] == "status superseded -> learning_fedcba9876543210"
+
+
+def test_cap_keeps_key_context_learnings(monkeypatch):
+    # 12-15: three live state specs cite 50-61 ids, most of them in Key Context.
+    _patch(monkeypatch, {}, {})
+    ids = [f"learning_{n:016x}" for n in range(60)]
+    out = _run("## Key Context\n" + "".join(f"- {i}\n" for i in ids))
+    assert out["checked"] == 60 and out["truncated"] is False
