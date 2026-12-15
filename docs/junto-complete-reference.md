@@ -157,6 +157,8 @@ Live sessions are mirrored to Mongo (`JUNTO_SESSION_PERSIST`, default on), so a 
 
 **Idle nudge and time zone.** An agent idle for `idle_park_minutes` (default 50) with at least `idle_park_min_context` (default 200K) of reported context gets one nudge. Its body is the project's idle policy, and it ends with the agent's local time and a DAY/NIGHT verdict. Pass `timezone="America/Denver"` (IANA) to `memory_start_session` to set the zone; otherwise `idle_park_timezone` applies, then America/Chicago. See README "Context Gauge and Idle-Park Nudge".
 
+**Context-size nudge.** An agent whose fresh gauge reading reaches `idle_park_big_context` (default 600K; 0 = off) gets a "park at your next clean stop" notice (`system_notice_kind: context_park_nudge`) even if it is busy. It repeats every 3h while the agent stays above. Opted-out, parked and Apron-hosted agents are skipped. Every idle and context nudge decision (sent, skipped with a reason, failed) is written to the `idle_park_events` collection (14-day TTL).
+
 ### 3.5 Guidelines
 
 The server maintains a set of **behavioral guidelines** that are injected into every agent's session at start. These are server-managed rules that override defaults from CLAUDE.md files and the system prompt template — when they conflict, guidelines win.
