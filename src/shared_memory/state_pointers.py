@@ -39,7 +39,10 @@ _FENCE = re.compile(r"^\s*(```|~~~)")
 _ID = re.compile(
     r"\b(msg_sched_[0-9a-f]{12}|backlog_[0-9a-f]{12}|msg_[0-9a-f]{12}|learning_[0-9a-f]{16})\b"
 )
-MAX_IDS = 40
+# 40 cut off the Key Context learnings (the "pull X before Y" pointers, last in
+# document order) on 3 of 83 state specs (12-15: 61, 53, 50 ids). Lookups are
+# batched per kind, so the cap is about response size, not query count.
+MAX_IDS = 100
 CLOSED_BACKLOG = {"done", "wont_do", "duplicate"}
 PROJECT_PREFIX = "proj_"
 # Role/tech-scoped learnings live in shared_scoped, not shared_patterns
@@ -230,7 +233,11 @@ async def check_pointers(db, chroma, project: str, content: str, spec_updated: s
                 if meta is None:
                     what[i] = "not found"
                 elif st != "active":
-                    what[i] = f"status {st}"
+                    # Name the replacement so the reader can follow it in one hop
+                    # instead of acting on the stale pointer (arXiv 2612.06827:
+                    # supersession leaks through derived objects like this spec).
+                    repl = (meta or {}).get("superseded_by")
+                    what[i] = f"status {st} -> {repl}" if repl else f"status {st}"
 
         changed = [{"id": i, "kind": kind_of(i), "section": s, "what": what[i]}
                    for i, s in pointers if i in what]
