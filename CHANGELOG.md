@@ -7,6 +7,9 @@ version via `memory_health` (`server_version`).
 ## [Unreleased]
 
 ### Added
+- **Context-size park nudge + idle-park decision log** (Tom 2026-12-15).
+  - New push_control key `idle_park_big_context` (default 600000, 0 = off). An agent whose fresh gauge reading (<30 min old) is at or above it gets a `context_park_nudge` system notice: "park at your next clean stop", even when busy. It repeats every 3h while above. Opted-out, parked and Apron-hosted ("apron host inbox") agents are skipped. Why: coordinator@apron reached 727K over 6 days with one idle nudge, because it never sat idle at the right moment.
+  - New `idle_park_events` collection (14-day TTL): every idle and context nudge decision, with outcome sent/skipped/failed and a reason (optout, disabled, below_min_context, own_reminder_due, parked, apron_hosted). Timers and container logs are lost on restart, so a missed nudge couldn't be explained before.
 - **Shared-settings sync for hosts like Apron** (interface:apron-junto-settings-v0 0.3.0, project apron; Tom 2026-12-10). Generic and off by default.
   - `settings_version` on project and agent rows, bumped by `memory_project` set_mode, update_agent (role_description / profile) and the /admin roles editor. get/list return it (0 when unset).
   - `expected_version` on set_mode / update_agent: compare-and-set. A stale write changes nothing and returns `conflict: true` + `current_version`.

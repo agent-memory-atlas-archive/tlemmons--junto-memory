@@ -55,6 +55,9 @@ Mechanics:
   /clear+go'd" body with their reported context size; it overrides the
   project policy text (Tom 2026-10-17). Since 2026-10-26 only at night
   (21-05 America/Chicago); by day they get the project policy like everyone.
+- Context-size nudge (sweep_big_context, 2026-12-15): at idle_park_big_context
+  (default 600K) an agent is told to park at its next clean stop even when
+  busy, every 3h while above. Every decision lands in idle_park_events.
 - Self-wake skip: no nudge while the agent has its own pending reminder due
   within SELF_WAKE_WINDOW_SECONDS (it has already armed a wake). The timer is
   still marked nudged, so the reminder's turn re-arms it as usual.
@@ -302,22 +305,78 @@ def mark_nudged(project: str, agent: str, now: Optional[float] = None) -> None:
         timer["nudged_wall"] = utc_now().isoformat()
 
 
-def _threshold_from_config(db, project: str, agent: str) -> int:
+def _threshold_and_reason(db, project: str, agent: str) -> Tuple[int, Optional[str]]:
+    """(idle minutes, None) when the agent may be nudged, else (0, skip reason)."""
     from shared_memory.push_control import get_effective_config
 
     cfg = get_effective_config(db, project)
     minutes = cfg.get("idle_park_minutes") or 0
     optout = cfg.get("idle_park_optout") or ""
     if agent in {a.strip() for a in str(optout).split(",") if a.strip()}:
-        return 0
+        return 0, "optout"
     if not minutes:
-        return 0
+        return 0, "disabled"
     min_context = int(cfg.get("idle_park_min_context") or 0)
     if min_context:
         tokens = _reported_context_tokens(db, agent, project=project)
         if tokens is not None and tokens < min_context:
-            return 0
-    return int(minutes)
+            return 0, f"below_min_context ({tokens} < {min_context})"
+    return int(minutes), None
+
+
+def _threshold_from_config(db, project: str, agent: str) -> int:
+    return _threshold_and_reason(db, project, agent)[0]
+
+
+# Every nudge decision (sent, skipped and why, failed) is written here, so a
+# missed nudge can be explained after the fact. In-memory timers and container
+# logs both vanish on restart (coordinator@apron sat idle at 600-700K for two
+# nights with one nudge, 12-13/12-14, and nothing was left to say why).
+EVENTS_COLLECTION = "idle_park_events"
+EVENTS_TTL_DAYS = 14
+
+
+def _log_event(db, project: str, agent: str, kind: str, outcome: str, **extra) -> None:
+    """Best effort: a logging failure never blocks a nudge."""
+    from shared_memory.helpers import utc_now
+
+    try:
+        now = utc_now()
+        doc = {"project": project, "agent": agent, "kind": kind, "outcome": outcome,
+               "at": now, "expire_at": now + timedelta(days=EVENTS_TTL_DAYS)}
+        doc.update({k: v for k, v in extra.items() if v is not None})
+        db[EVENTS_COLLECTION].insert_one(doc)
+    except Exception as e:
+        log.debug("idle-park: event log failed for %s/%s: %s", agent, project, e)
+
+
+def _log_idle_skips(db, now: Optional[float] = None) -> int:
+    """Record, once per idle period, agents idle past the threshold but not nudged.
+
+    due_agents() drops them silently (opted out, below the context floor, or
+    disabled); without this an absent nudge looks like a bug.
+    """
+    from shared_memory.push_control import get_effective_config
+
+    now = time.monotonic() if now is None else now
+    logged = 0
+    for (project, agent), timer in list(_timers.items()):
+        if timer.get("nudged_at") is not None or timer.get("skip_logged_for") == timer["last_real"]:
+            continue
+        try:
+            base = int(get_effective_config(db, project).get("idle_park_minutes") or 0)
+        except Exception:
+            continue
+        if not base or now - timer["last_real"] < base * 60:
+            continue
+        minutes, reason = _threshold_and_reason(db, project, agent)
+        if minutes:
+            continue
+        timer["skip_logged_for"] = timer["last_real"]
+        _log_event(db, project, agent, "idle", "skipped", reason=reason,
+                   idle_minutes=int((now - timer["last_real"]) // 60))
+        logged += 1
+    return logged
 
 
 # The box reporter refreshes the gauge every ~60s. A reading older than this
@@ -588,13 +647,14 @@ def _has_pending_self_wake(db, project: str, agent: str, now_wall=None) -> bool:
     return doc is not None
 
 
-async def _send_nudge(db, project: str, agent: str, minutes: int) -> Optional[str]:
+async def _send_nudge(db, project: str, agent: str, minutes: int,
+                      kind: str = "idle_park_nudge", text: Optional[Tuple[str, str]] = None) -> Optional[str]:
     from shared_memory.config import MESSAGE_INFO_TTL_HOURS
     from shared_memory.helpers import utc_now
     from shared_memory.tools.messaging import _build_announce_packet, _notify_inbox_for_send
 
     message_id = f"msg_{uuid.uuid4().hex[:12]}"
-    subject, body = nudge_text(db, project, minutes, agent)
+    subject, body = text or nudge_text(db, project, minutes, agent)
     now = utc_now()
     # One live nudge per recipient. An agent whose terminal is closed never
     # reads them, so they piled up (96 for one agent on spg over 11 days,
@@ -606,7 +666,7 @@ async def _send_nudge(db, project: str, agent: str, minutes: int) -> Optional[st
     try:
         db.messages.update_many(
             {"to_instance": agent, "to_project": project, "status": "pending",
-             "system_notice_kind": "idle_park_nudge"},
+             "system_notice_kind": kind},
             {"$set": {"status": "completed", "completed_at": now, "superseded_by": message_id}},
         )
     except Exception as e:
@@ -635,7 +695,7 @@ async def _send_nudge(db, project: str, agent: str, minutes: int) -> Optional[st
         "emission_count": 0,
         "recency_bypass": False,
         "is_system_notice": True,
-        "system_notice_kind": "idle_park_nudge",
+        "system_notice_kind": kind,
         "created_at": now,
         "expire_at": now + timedelta(hours=MESSAGE_INFO_TTL_HOURS),
         "delivered_at": None,
@@ -663,13 +723,131 @@ async def sweep_once(db) -> int:
         if _has_pending_self_wake(db, project, agent):
             log.info("idle-park: skipped %s/%s, own reminder due within %ss",
                      agent, project, SELF_WAKE_WINDOW_SECONDS)
+            _log_event(db, project, agent, "idle", "skipped", reason="own_reminder_due",
+                       idle_minutes=minutes)
             continue
         try:
             msg_id = await _send_nudge(db, project, agent, minutes)
             sent += 1
             log.info("idle-park: nudged %s/%s after %s min idle (%s)", agent, project, minutes, msg_id)
+            _log_event(db, project, agent, "idle", "sent", message_id=msg_id, idle_minutes=minutes,
+                       context_tokens=_reported_context_tokens(db, agent, project=project))
         except Exception as e:
             log.error("idle-park: nudge failed for %s/%s: %s", agent, project, e)
+            _log_event(db, project, agent, "idle", "failed", reason=f"{type(e).__name__}: {e}")
+    try:
+        _log_idle_skips(db)
+    except Exception as e:
+        log.warning("idle-park: skip logging failed: %s", e)
+    try:
+        await sweep_big_context(db)
+    except Exception as e:
+        log.warning("idle-park: big-context pass failed: %s", e)
+    return sent
+
+
+# ── Context-size nudge (Tom 2026-12-15) ──────────────────────────────────────
+# The idle nudge needs 50 quiet minutes. A busy agent never gets them and can
+# run out of context. coordinator@apron reached 727K over 6 days with one
+# nudge. Above idle_park_big_context, nudge regardless of idle time, at most
+# every BIG_CONTEXT_REPEAT_HOURS while it stays above. Apron-hosted agents are
+# skipped (Apron enforces its own contextBudget), as are opted-out and parked
+# agents.
+BIG_CONTEXT_KIND = "context_park_nudge"
+BIG_CONTEXT_REPEAT_HOURS = 3
+APRON_HOST_TASKS = frozenset({"apron host inbox"})
+BIG_CONTEXT_SUBJECT = "Context ~{k}K: park at your next clean stop"
+BIG_CONTEXT_BODY = (
+    "Your reported context is ~{k}K tokens (this project's limit is {limit_k}K). "
+    "Park at your next clean stopping point, even if you are busy: step 0 is "
+    "memory_get_skill(\"parking\"). Not mid-way through an irreversible step. "
+    "If a human is actively working with you, tell them instead and let them decide. "
+    "Repeats every {hours}h while you stay above the limit."
+)
+
+# (project, agent) -> wall-clock datetime of the last context nudge.
+_big_nudged: Dict[Tuple[str, str], datetime] = {}
+
+
+def _apron_hosted(project: str, agent: str) -> bool:
+    from shared_memory.helpers import normalize_project
+    from shared_memory.state import active_sessions
+
+    want = normalize_project(project)
+    for info in list(active_sessions.values()):
+        if info.get("claude_instance") != agent or normalize_project(info.get("project") or "") != want:
+            continue
+        task = (info.get("task") or info.get("task_description") or "").strip().lower()
+        if task in APRON_HOST_TASKS:
+            return True
+    return False
+
+
+def _last_big_nudge(db, project: str, agent: str) -> Optional[datetime]:
+    """In-memory stamp, else the event log (so a restart doesn't re-nudge at once)."""
+    at = _big_nudged.get((project, agent))
+    if at is not None:
+        return at
+    try:
+        doc = db[EVENTS_COLLECTION].find_one(
+            {"project": project, "agent": agent, "kind": "context", "outcome": "sent"},
+            {"at": 1}, sort=[("at", -1)])
+    except Exception:
+        return None
+    at = (doc or {}).get("at")
+    if isinstance(at, datetime) and at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at if isinstance(at, datetime) else None
+
+
+async def sweep_big_context(db, now_wall: Optional[datetime] = None) -> int:
+    """Nudge agents whose fresh gauge reading is at/above idle_park_big_context."""
+    from shared_memory.helpers import parse_timestamp, utc_now
+    from shared_memory.push_control import get_effective_config
+
+    if db is None:
+        return 0
+    now_wall = now_wall or utc_now()
+    sent = 0
+    rows = db.agent_status.find(
+        {"project": {"$ne": None}, "context_tokens": {"$gte": 100_000}},
+        {"project": 1, "instance": 1, "context_tokens": 1, "context_reported_at": 1})
+    for row in rows:
+        project, agent, tokens = row.get("project"), row.get("instance"), row.get("context_tokens")
+        if not project or not agent or not isinstance(tokens, int):
+            continue
+        reported = parse_timestamp(row.get("context_reported_at"))
+        if reported is None or now_wall - reported > CONTEXT_GAUGE_MAX_AGE:
+            continue
+        cfg = get_effective_config(db, project)
+        limit = int(cfg.get("idle_park_big_context") or 0)
+        if not limit or tokens < limit:
+            continue
+        key = (project, agent)
+        last = _last_big_nudge(db, project, agent)
+        if last is not None and now_wall - last < timedelta(hours=BIG_CONTEXT_REPEAT_HOURS):
+            continue
+        optout = {a.strip() for a in str(cfg.get("idle_park_optout") or "").split(",") if a.strip()}
+        reason = ("optout" if agent in optout else "parked" if key in _parked
+                  else "apron_hosted" if _apron_hosted(project, agent) else None)
+        if reason:
+            # Stamp so the skip is logged once per repeat window, not every sweep.
+            _big_nudged[key] = now_wall
+            _log_event(db, project, agent, "context", "skipped", reason=reason, context_tokens=tokens)
+            continue
+        _big_nudged[key] = now_wall
+        k, limit_k = round(tokens / 1000), round(limit / 1000)
+        tz = agent_timezone(db, project, agent)
+        subject = BIG_CONTEXT_SUBJECT.format(k=k)
+        body = BIG_CONTEXT_BODY.format(k=k, limit_k=limit_k, hours=BIG_CONTEXT_REPEAT_HOURS) + "\n\n" + _clock_line(tz)
+        try:
+            msg_id = await _send_nudge(db, project, agent, 0, kind=BIG_CONTEXT_KIND, text=(subject, body))
+            sent += 1
+            log.info("idle-park: context nudge %s/%s at %s tokens (%s)", agent, project, tokens, msg_id)
+            _log_event(db, project, agent, "context", "sent", message_id=msg_id, context_tokens=tokens)
+        except Exception as e:
+            log.error("idle-park: context nudge failed for %s/%s: %s", agent, project, e)
+            _log_event(db, project, agent, "context", "failed", reason=f"{type(e).__name__}: {e}")
     return sent
 
 

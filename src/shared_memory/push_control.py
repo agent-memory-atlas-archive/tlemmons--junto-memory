@@ -47,6 +47,7 @@ DEFAULT_INCIDENT_PAD_SECONDS = 300
 DEFAULT_WARN_FRACTION = 0.8        # budget_warn alert at this fraction of push_budget
 DEFAULT_IDLE_PARK_MINUTES = 50     # under the ~60-min prompt-cache TTL (idle_park.py)
 DEFAULT_IDLE_PARK_MIN_CONTEXT = 200_000  # below this a warm park doesn't pay for itself
+DEFAULT_IDLE_PARK_BIG_CONTEXT = 600_000  # context-size park nudge even when busy (idle_park.py); 0 = off
 DEFAULT_ACTION_LAPSE_DAYS = 30     # open action obligations lapse after this (action_lapse.py)
 DEFAULT_ACTION_LAPSE_RESPONDED_DAYS = 7  # answered-but-never-closed tasks/blockers lapse after this
 EMISSION_HISTORY_TTL_DAYS = 90     # hourly peak docs age out after this
@@ -68,6 +69,7 @@ CONFIG_KEYS = {
     "idle_park_minutes": int,       # idle→park nudge threshold; 0 disables (idle_park.py)
     "idle_park_optout": str,        # comma-separated agent names never nudged
     "idle_park_min_context": int,   # only nudge agents whose reported context >= this
+    "idle_park_big_context": int,   # park nudge at this context size even when not idle; 0 disables
     "idle_park_autoreset": str,     # comma-separated agents auto-/clear+go'd after a nudged park
     "idle_park_policy": str,        # idle-policy text for projects without a park_on_idle_nudge guideline
     "idle_park_timezone": str,      # IANA zone for day/night when the agent set none (default America/Chicago)
@@ -273,6 +275,11 @@ def init_push_control_indexes(db) -> None:
     # Trigger lookups for dashboards.
     alerts.create_index([("trigger", 1), ("created_at", -1)])
 
+    # Idle-park decision log (idle_park._log_event): TTL + per-agent reads.
+    events = db.idle_park_events
+    events.create_index("expire_at", expireAfterSeconds=0)
+    events.create_index([("project", 1), ("agent", 1), ("at", -1)])
+
     # Limit-watch hourly peaks (design:limit-watch-v0). One doc per
     # (sender, hour); TTL ages them out so the collection stays bounded.
     hist = db.emission_history
@@ -299,6 +306,7 @@ def _default_config_dict() -> Dict[str, Any]:
         "idle_park_minutes": DEFAULT_IDLE_PARK_MINUTES,
         "idle_park_optout": "",
         "idle_park_min_context": DEFAULT_IDLE_PARK_MIN_CONTEXT,
+        "idle_park_big_context": DEFAULT_IDLE_PARK_BIG_CONTEXT,
         "idle_park_autoreset": "",
         "idle_park_policy": "",
         "idle_park_timezone": "",
@@ -374,7 +382,7 @@ def set_config_value(db, project: Optional[str], key: str, value: Any, actor: st
                "incident_pad_messages", "incident_pad_seconds") and isinstance(value, int):
         if value < 1:
             return {"error": f"{key} must be >= 1"}
-    if key in ("idle_park_minutes", "idle_park_min_context", "action_lapse_days",
+    if key in ("idle_park_minutes", "idle_park_min_context", "idle_park_big_context", "action_lapse_days",
                                                          "action_lapse_responded_days") and isinstance(value, int) and value < 0:
         return {"error": f"{key} must be >= 0"}
     if key == "warn_fraction" and isinstance(value, float):

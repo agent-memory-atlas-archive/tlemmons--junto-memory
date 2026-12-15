@@ -720,3 +720,133 @@ async def test_new_nudge_supersedes_unread_old_one_and_carries_ttl(monkeypatch):
     assert by_id[first]["status"] == "completed" and by_id[first]["superseded_by"] == second
     assert by_id[second]["status"] == "pending" and by_id[other]["status"] == "pending"
     assert by_id[second]["expire_at"] > by_id[second]["created_at"]
+
+
+# ── decision log + context-size nudge (2026-12-15) ──────────────────────────
+
+class _FakeColl:
+    def __init__(self, docs=None):
+        self.docs = list(docs or [])
+
+    def insert_one(self, doc):
+        self.docs.append(doc)
+
+    def find(self, flt=None, proj=None):
+        return list(self.docs)
+
+    def find_one(self, flt=None, proj=None, sort=None):
+        hits = [d for d in self.docs if all(d.get(k) == v for k, v in (flt or {}).items())]
+        return sorted(hits, key=lambda d: d.get("at"), reverse=True)[0] if hits else None
+
+
+class _EventDb(_FakeDb):
+    def __init__(self, status=()):
+        super().__init__()
+        self.idle_park_events = _FakeColl()
+        self.agent_status = _FakeColl(status)
+
+    def __getitem__(self, name):
+        return getattr(self, name)
+
+
+def _pc_cfg(**over):
+    base = {"idle_park_minutes": 50, "idle_park_optout": "", "idle_park_min_context": 200_000,
+            "idle_park_big_context": 600_000}
+    base.update(over)
+    return lambda db, project: base
+
+
+def _fresh(minutes_ago=1):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
+
+
+@pytest.fixture
+def _quiet_push(monkeypatch):
+    from shared_memory.tools import messaging
+
+    async def fake_notify(project, agent, packet=None):
+        return None
+
+    monkeypatch.setattr(messaging, "_notify_inbox_for_send", fake_notify)
+    idle_park._big_nudged.clear()
+    yield
+    idle_park._big_nudged.clear()
+
+
+async def test_sent_idle_nudge_is_logged(monkeypatch, _quiet_push):
+    from shared_memory import push_control
+    monkeypatch.setattr(push_control, "get_effective_config", _pc_cfg())
+    monkeypatch.setattr(idle_park, "_threshold_from_config", lambda db, p, a: 50)
+    monkeypatch.setattr(idle_park, "_has_pending_self_wake", lambda db, p, a: False)
+    monkeypatch.setattr(idle_park, "_reported_context_tokens", lambda db, a, project=None: 700_000)
+    note_tool_call("memory_query", "s_agent", now=0)
+    idle_park._timers[KEY]["last_real"] -= 10_000_000
+    db = _EventDb()
+    assert await idle_park.sweep_once(db) == 1
+    ev = db.idle_park_events.docs
+    assert [(e["kind"], e["outcome"]) for e in ev] == [("idle", "sent")]
+    assert ev[0]["context_tokens"] == 700_000 and ev[0]["expire_at"] > ev[0]["at"]
+
+
+async def test_idle_skip_logged_once_per_idle_period(monkeypatch, _quiet_push):
+    from shared_memory import push_control
+    monkeypatch.setattr(push_control, "get_effective_config", _pc_cfg(idle_park_optout="memory"))
+    note_tool_call("memory_query", "s_agent", now=0)
+    idle_park._timers[KEY]["last_real"] -= 10_000_000
+    db = _EventDb()
+    assert await idle_park.sweep_once(db) == 0
+    assert await idle_park.sweep_once(db) == 0
+    ev = [e for e in db.idle_park_events.docs if e["kind"] == "idle"]
+    assert len(ev) == 1 and ev[0]["outcome"] == "skipped" and ev[0]["reason"] == "optout"
+
+
+async def test_context_nudge_sent_when_busy_and_repeats_after_window(monkeypatch, _quiet_push):
+    from datetime import datetime, timedelta, timezone
+
+    from shared_memory import push_control
+    monkeypatch.setattr(push_control, "get_effective_config", _pc_cfg())
+    monkeypatch.setattr(idle_park, "agent_timezone", lambda db, p, a: "America/Chicago")
+    db = _EventDb([{"project": "apron", "instance": "coordinator", "context_tokens": 727_000,
+                    "context_reported_at": _fresh()}])
+    now = datetime.now(timezone.utc)
+    assert await idle_park.sweep_big_context(db, now_wall=now) == 1
+    msg = db.messages.docs[0]
+    assert msg["system_notice_kind"] == "context_park_nudge" and msg["to_instance"] == "coordinator"
+    assert "~727K" in msg["subject"] and "600K" in msg["message"]
+    assert await idle_park.sweep_big_context(db, now_wall=now + timedelta(hours=1)) == 0
+    later = now + timedelta(hours=3, minutes=1)
+    db.agent_status.docs[0]["context_reported_at"] = later.isoformat()  # still reporting, still big
+    assert await idle_park.sweep_big_context(db, now_wall=later) == 1
+    # the newer nudge supersedes the unread older one
+    assert db.messages.docs[0]["status"] == "completed"
+
+
+async def test_context_nudge_skips(monkeypatch, _quiet_push):
+    from shared_memory import push_control
+    monkeypatch.setattr(push_control, "get_effective_config", _pc_cfg(idle_park_optout="las-service"))
+    active_sessions["s_host"] = {"project": "junto", "claude_instance": "hosted", "task": "apron host inbox"}
+    idle_park._parked.add(("junto", "parked"))
+    try:
+        db = _EventDb([
+            {"project": "junto", "instance": "small", "context_tokens": 500_000, "context_reported_at": _fresh()},
+            {"project": "junto", "instance": "stale", "context_tokens": 900_000, "context_reported_at": _fresh(45)},
+            {"project": "accounting", "instance": "las-service", "context_tokens": 900_000, "context_reported_at": _fresh()},
+            {"project": "junto", "instance": "hosted", "context_tokens": 900_000, "context_reported_at": _fresh()},
+            {"project": "junto", "instance": "parked", "context_tokens": 900_000, "context_reported_at": _fresh()},
+        ])
+        assert await idle_park.sweep_big_context(db) == 0
+        reasons = sorted(e["reason"] for e in db.idle_park_events.docs)
+        assert reasons == ["apron_hosted", "optout", "parked"]
+        assert await idle_park.sweep_big_context(db) == 0
+        assert len(db.idle_park_events.docs) == 3  # skips logged once per window
+    finally:
+        active_sessions.pop("s_host", None)
+
+
+async def test_context_nudge_off_when_zero(monkeypatch, _quiet_push):
+    from shared_memory import push_control
+    monkeypatch.setattr(push_control, "get_effective_config", _pc_cfg(idle_park_big_context=0))
+    db = _EventDb([{"project": "junto", "instance": "big", "context_tokens": 950_000,
+                    "context_reported_at": _fresh()}])
+    assert await idle_park.sweep_big_context(db) == 0 and db.messages.docs == []
